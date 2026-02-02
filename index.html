@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>音樂感應 - 智慧補償版</title>
+    <style>
+        body { margin: 0; background-color: #000; overflow: hidden; cursor: pointer; }
+        #ui {
+            position: absolute;
+            bottom: 30px; left: 50%; transform: translateX(-50%);
+            color: #ffdae0; font-family: sans-serif; text-align: center;
+            user-select: none; pointer-events: none; text-shadow: 0 0 10px rgba(255,192,203,0.8);
+            width: 100%;
+        }
+        #status-dot { display: inline-block; width: 10px; height: 10px; background-color: red; border-radius: 50%; margin-right: 8px; }
+    </style>
+</head>
+<body>
+
+<div id="ui">
+    <p><b>— 星塵山茶花：自動感應模式 —</b></p>
+    <p id="hint"><span id="status-dot"></span>點擊畫面啟動偵測</p>
+</div>
+
+<script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+</script>
+
+<script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+    let audioContext, analyser, dataArray;
+    let audioStarted = false;
+    let maxVolume = 1.0; // 動態紀錄最大音量
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.set(0, 1, 5);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+
+    function createCircleTexture() {
+        const size = 128;
+        const canvas = document.createElement('canvas');
+        canvas.width = size; canvas.height = size;
+        const context = canvas.getContext('2d');
+        const gradient = context.createRadialGradient(size/2, size/2, 0, size/2, size/2, size/2);
+        gradient.addColorStop(0, 'rgba(255,255,255,1)');
+        gradient.addColorStop(0.2, 'rgba(255,255,255,0.7)');
+        gradient.addColorStop(0.5, 'rgba(255,255,255,0.1)');
+        gradient.addColorStop(1, 'rgba(255,255,255,0)');
+        context.fillStyle = gradient;
+        context.fillRect(0, 0, size, size);
+        return new THREE.CanvasTexture(canvas);
+    }
+
+    const particleMaterial = new THREE.ShaderMaterial({
+        uniforms: {
+            uTime: { value: 0 },
+            uProgress: { value: 0 },
+            uTexture: { value: createCircleTexture() }
+        },
+        vertexShader: `
+            uniform float uTime;
+            uniform float uProgress;
+            attribute vec3 aRandom;
+            varying float vOpacity;
+            void main() {
+                vec3 pos = position;
+                // 基礎呼吸
+                float breathe = sin(uTime * 1.5) * 0.05;
+                // 聲音擴散 (增加抖動細節)
+                pos += aRandom * (uProgress + breathe) * 2.5;
+                vOpacity = 1.0 - uProgress * 0.5;
+                vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+                gl_PointSize = (8.0 + 20.0 * uProgress) * (1.0 / -mvPosition.z);
+                gl_Position = projectionMatrix * mvPosition;
+            }
+        `,
+        fragmentShader: `
+            uniform sampler2D uTexture;
+            varying float vOpacity;
+            void main() {
+                vec4 texColor = texture2D(uTexture, gl_PointCoord);
+                gl_FragColor = texColor * vec4(0.95, 0.8, 1.0, vOpacity);
+            }
+        `,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+    });
+
+    let points;
+    const loader = new GLTFLoader();
+    loader.load('./山茶.glb', (gltf) => {
+        const vertices = [];
+        gltf.scene.traverse((child) => {
+            if (child.isMesh) {
+                const posAttr = child.geometry.attributes.position;
+                for (let i = 0; i < posAttr.count; i++) {
+                    vertices.push(posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i));
+                }
+            }
+        });
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+        const randoms = new Float32Array(vertices.length);
+        for (let i = 0; i < vertices.length; i++) {
+            randoms[i] = (Math.random() - 0.5) * 2.0;
+        }
+        geometry.setAttribute('aRandom', new THREE.BufferAttribute(randoms, 3));
+        points = new THREE.Points(geometry, particleMaterial);
+        scene.add(points);
+        const box = new THREE.Box3().setFromObject(points);
+        const center = box.getCenter(new THREE.Vector3());
+        points.position.sub(center); 
+    });
+
+    window.addEventListener('click', async () => {
+        if (audioStarted) return;
+        try {
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            // 關鍵優化：關閉回聲消除和自動增益，讓原始音樂進入
+            const stream = await navigator.mediaDevices.getUserMedia({ 
+                audio: {
+                    echoCancellation: false,
+                    noiseSuppression: false,
+                    autoGainControl: false
+                } 
+            });
+            const source = audioContext.createMediaStreamSource(stream);
+            analyser = audioContext.createAnalyser();
+            analyser.fftSize = 256;
+            analyser.smoothingTimeConstant = 0.8; // 讓動畫平滑
+            source.connect(analyser);
+            dataArray = new Uint8Array(analyser.frequencyBinCount);
+            audioStarted = true;
+            document.getElementById('status-dot').style.backgroundColor = '#00ff00';
+            document.getElementById('hint').innerHTML = '感應中... 請嘗試調整電腦音量';
+        } catch (err) {
+            document.getElementById('hint').innerText = "麥克風啟動失敗";
+        }
+    });
+
+    const clock = new THREE.Clock();
+    function animate() {
+        requestAnimationFrame(animate);
+        const elapsedTime = clock.getElapsedTime();
+
+        if (points) {
+            points.rotation.y += 0.005;
+            let targetProgress = 0;
+
+            if (audioStarted) {
+                analyser.getByteFrequencyData(dataArray);
+                
+                // 專門抓低頻段（通常是鼓點）
+                let lowFreqSum = 0;
+                let lowFreqRange = 10; 
+                for (let i = 0; i < lowFreqRange; i++) {
+                    lowFreqSum += dataArray[i];
+                }
+                let average = lowFreqSum / lowFreqRange;
+
+                // 智慧補償：自動尋找當前的最大音量作為基準
+                if (average > maxVolume) maxVolume = average;
+                
+                // 將 0 ~ maxVolume 映射到 0 ~ 1.2
+                targetProgress = (average / (maxVolume + 1)) * 1.5;
+
+                // 隨時間緩慢降低 maxVolume 基準，以適應音樂變化
+                maxVolume *= 0.998; 
+                if (maxVolume < 20) maxVolume = 20; 
+            }
+
+            particleMaterial.uniforms.uProgress.value = THREE.MathUtils.lerp(
+                particleMaterial.uniforms.uProgress.value, targetProgress, 0.1
+            );
+            particleMaterial.uniforms.uTime.value = elapsedTime;
+        }
+        controls.update();
+        renderer.render(scene, camera);
+    }
+    animate();
+
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+</script>
+</body>
+</html>
